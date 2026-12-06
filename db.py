@@ -35,6 +35,13 @@ EXPIRY_DAYS = {
 }
 
 MAX_PURCHASE_AGE = timedelta(days=365)
+MANUAL_RECIPE_LIMIT = 2
+WEEK = timedelta(days=7)
+REMINDER_GRACE = timedelta(minutes=5)
+
+
+def _db_time(value):
+    return value.isoformat(sep=" ", timespec="seconds")
 
 
 def get_connection():
@@ -113,11 +120,40 @@ def init_db():
             reminder_sent BOOLEAN NOT NULL DEFAULT 0
         )
     """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS manual_recipe_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            period_start TEXT NOT NULL
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_manual_recipe_period ON manual_recipe_usage(user_id, period_start)")
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS weekly_reminders (
+            user_id INTEGER PRIMARY KEY,
+            next_at TEXT NOT NULL,
+            sent_count INTEGER NOT NULL DEFAULT 0
+        )
+    """)
+    c.execute("CREATE INDEX IF NOT EXISTS idx_weekly_reminder_due ON weekly_reminders(next_at)")
+    c.execute("""
+        INSERT OR IGNORE INTO weekly_reminders (user_id, next_at)
+        SELECT user_id, datetime(first_started_at, '+7 days') FROM start_events
+    """)
+    # A Telegram Stars payment identifies a bot user even if no /start was recorded.
+    c.execute("""
+        INSERT OR IGNORE INTO weekly_reminders (user_id, next_at)
+        SELECT user_id, datetime(MAX(created_at), 'localtime', '+7 days')
+        FROM payments
+        WHERE currency = 'XTR' AND payment_id <> ''
+        GROUP BY user_id
+    """)
     conn.commit()
     conn.close()
 
 
 SUBSCRIPTION_DAYS = 30
+SUBSCRIPTION_PRICE = 50
 
 
 def _has_active_subscription(conn, user_id):
@@ -171,6 +207,43 @@ def has_active_subscription(user_id):
     conn = get_connection()
     try:
         return _has_active_subscription(conn, user_id)
+    finally:
+        conn.close()
+
+
+def reserve_manual_recipe(user_id, now=None):
+    """Reserve a free recipe in an atomic seven-day window."""
+    now = now or datetime.now()
+    conn = get_connection()
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if _has_active_subscription(conn, user_id):
+                return True, None
+            conn.execute(
+                "DELETE FROM manual_recipe_usage WHERE user_id = ? AND period_start <= ?",
+                (user_id, _db_time(now - WEEK)),
+            )
+            count, period_start = conn.execute(
+                "SELECT COUNT(*), MIN(period_start) FROM manual_recipe_usage WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            if count >= MANUAL_RECIPE_LIMIT:
+                return False, None
+            reservation = conn.execute(
+                "INSERT INTO manual_recipe_usage (user_id, period_start) VALUES (?, ?)",
+                (user_id, period_start or _db_time(now)),
+            )
+            return True, reservation.lastrowid
+    finally:
+        conn.close()
+
+
+def release_manual_recipe(reservation_id):
+    conn = get_connection()
+    try:
+        with conn:
+            conn.execute("DELETE FROM manual_recipe_usage WHERE id = ?", (reservation_id,))
     finally:
         conn.close()
 
@@ -416,42 +489,68 @@ def record_start(user_id):
         conn.close()
 
 
-def get_users_needing_reminder():
-    """Возвращает user_id тех, чей 23-часовой таймер истёк (окно 30 мин), не прислал чек."""
+def record_bot_activity(user_id, now=None):
+    now = now or datetime.now()
     conn = get_connection()
     try:
-        now = datetime.now()
-        # Более ранняя граница (23 часа 30 минут назад)
-        window_end = (now - timedelta(hours=23, minutes=30)).strftime("%Y-%m-%d %H:%M:%S")
-        # Более поздняя граница (23 часа 00 минут назад)
-        window_start = (now - timedelta(hours=23, minutes=00)).strftime("%Y-%m-%d %H:%M:%S")
-
-        rows = conn.execute("""
-            SELECT se.user_id, se.first_started_at
-            FROM start_events se
-            WHERE se.first_started_at BETWEEN ? AND ?
-              AND se.reminder_sent = 0
-              AND NOT EXISTS (
-                  SELECT 1 FROM usage_counters uc
-                  WHERE uc.user_id = se.user_id
-                    AND uc.period_type = 'total'
-                    AND uc.used_count > 0
-              )
-        """, (window_end, window_start)).fetchall()
-        return [(r[0], r[1]) for r in rows]
+        with conn:
+            conn.execute("""
+                INSERT INTO weekly_reminders (user_id, next_at) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET next_at = MAX(next_at, excluded.next_at)
+            """, (user_id, _db_time(now + WEEK)))
     finally:
         conn.close()
 
 
-def mark_reminder_sent(user_id):
-    """Помечает напоминание как отправленное."""
+def get_due_weekly_reminders(now=None):
+    now = now or datetime.now()
+    cutoff = _db_time(now - REMINDER_GRACE)
+    week_seconds = int(WEEK.total_seconds())
     conn = get_connection()
     try:
-        conn.execute(
-            "UPDATE start_events SET reminder_sent = 1 WHERE user_id = ?",
-            (user_id,),
-        )
-        conn.commit()
+        with conn:
+            # Move missed slots forward in whole weeks, preserving the time of day.
+            conn.execute("""
+                UPDATE weekly_reminders
+                SET next_at = datetime(
+                    strftime('%s', next_at)
+                    + ((strftime('%s', ?) - strftime('%s', next_at)) / ? + 1) * ?,
+                    'unixepoch'
+                )
+                WHERE next_at < ?
+            """, (cutoff, week_seconds, week_seconds, cutoff))
+            return conn.execute("""
+                SELECT user_id FROM weekly_reminders
+                WHERE next_at BETWEEN ? AND ?
+                  AND NOT EXISTS (SELECT 1 FROM products WHERE products.user_id = weekly_reminders.user_id)
+                ORDER BY next_at, user_id
+            """, (cutoff, _db_time(now))).fetchall()
+    finally:
+        conn.close()
+
+
+def claim_weekly_reminder(user_id, now=None):
+    """Reserve this week's send before calling Telegram, including on an uncertain delivery."""
+    now = now or datetime.now()
+    conn = get_connection()
+    try:
+        with conn:
+            claimed = conn.execute("""
+                UPDATE weekly_reminders SET next_at = ?
+                WHERE user_id = ? AND next_at BETWEEN ? AND ?
+                  AND NOT EXISTS (SELECT 1 FROM products WHERE products.user_id = weekly_reminders.user_id)
+                RETURNING sent_count
+            """, (_db_time(now + WEEK), user_id, _db_time(now - REMINDER_GRACE), _db_time(now))).fetchone()
+            return claimed
+    finally:
+        conn.close()
+
+
+def mark_weekly_reminder_sent(user_id):
+    conn = get_connection()
+    try:
+        with conn:
+            conn.execute("UPDATE weekly_reminders SET sent_count = sent_count + 1 WHERE user_id = ?", (user_id,))
     finally:
         conn.close()
 
@@ -482,10 +581,7 @@ def is_test_drive_passed(user_id: int) -> bool:
 
 
 def mark_test_drive_passed(user_id: int):
-    """
-    Помечает тест-драйв как пройденный.
-    Это автоматически отключает фоновый воркер напоминаний через 23ч.
-    """
+    """Помечает тест-драйв как пройденный."""
     conn = get_connection()
     try:
         conn.execute(
