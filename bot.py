@@ -1,5 +1,4 @@
 import asyncio
-import aiohttp
 import os
 import logging
 import uuid
@@ -8,14 +7,17 @@ from collections import defaultdict
 from datetime import datetime
 from contextlib import suppress
 from aiogram import Bot, Dispatcher, F
-from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, ChatMemberUpdated
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BotCommand, ChatMemberUpdated, LabeledPrice
 from aiogram.filters import Command
 from dotenv import load_dotenv
 
 from ocr import recognize_receipt
-from llm import parse_receipt_text, generate_recipes
+from llm import parse_receipt_text, generate_recipes, generate_manual_recipe
 from db import (
+    MANUAL_RECIPE_LIMIT,
+    SUBSCRIPTION_DAYS,
+    SUBSCRIPTION_PRICE,
     init_db,
     add_product,
     get_fridge,
@@ -31,9 +33,14 @@ from db import (
     activate_subscription,
     cleanup_expired_subscriptions,
     get_subscription_status,
+    has_active_subscription,
     record_start,
-    get_users_needing_reminder,
-    mark_reminder_sent,
+    record_bot_activity,
+    get_due_weekly_reminders,
+    claim_weekly_reminder,
+    mark_weekly_reminder_sent,
+    reserve_manual_recipe,
+    release_manual_recipe,
     is_test_drive_passed,
     mark_test_drive_passed,
 )
@@ -58,6 +65,28 @@ dp = Dispatcher()
 pending = {}
 processing = asyncio.Semaphore(2)
 ALERT_CHECK_INTERVAL = 60 * 60
+WEEKLY_REMINDER_CHECK_INTERVAL = 15
+MANUAL_RECIPE_BUTTON = InlineKeyboardButton(text="🍳 Рецепт из моих продуктов", callback_data="manual_recipe")
+RECEIPT_BUTTON = InlineKeyboardButton(text="📸 Как отправить чек", callback_data="receipt_instruction")
+SUBSCRIBE_BUTTON = InlineKeyboardButton(
+    text=f"⭐ Подписка за {SUBSCRIPTION_PRICE} Stars", callback_data="subscribe"
+)
+MANUAL_RECIPE_HINT = (
+    "Напишите через запятую, что у вас есть. Например: курица, сметана, лук. "
+    "Для одного продукта можно написать /recipe курица."
+)
+
+
+async def track_private_activity(handler, event, data):
+    message = event.message if isinstance(event, CallbackQuery) else event
+    user = event.from_user
+    if message and message.chat.type == "private" and user and not user.is_bot:
+        record_bot_activity(user.id)
+    return await handler(event, data)
+
+
+dp.message.outer_middleware(track_private_activity)
+dp.callback_query.outer_middleware(track_private_activity)
 
 
 def _consume_limit(usage, user_id, limit, period):
@@ -84,12 +113,14 @@ async def start(msg: Message):
             "🧊 *С возвращением!*\n\n"
             "Твой виртуальный холодильник ждет первый настоящий чек. "
             "Просто сфотографируй его и отправь мне обычной картинкой 📸",
-            parse_mode="Markdown"
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[MANUAL_RECIPE_BUTTON]]),
         )
         return
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✨ Запустить тест-драйв (без чека)", callback_data="run_demo")]
+        [InlineKeyboardButton(text="✨ Запустить тест-драйв (без чека)", callback_data="run_demo")],
+        [MANUAL_RECIPE_BUTTON],
     ])
 
     await msg.answer(
@@ -101,9 +132,8 @@ async def start(msg: Message):
         "Пришли мне фото бумажного чека из магазина. Я сам распознаю продукты, "
         "разложу их по полочкам и посчитаю сроки годности. Это полностью безопасно — "
         "я вижу только список покупок.\n\n"
-        "🛋 *Нет чека под рукой?*\n"
-        "Не страшно! Нажми кнопку ниже — я мгновенно заполню холодильник "
-        "тестовыми продуктами и покажу тебе магию ИИ-рецептов прямо сейчас.",
+        "🍳 *Хочешь приготовить ужин из того, что уже есть?*\n"
+        "Нажми «Рецепт из моих продуктов» или сразу напиши список через запятую.",
         reply_markup=kb,
         parse_mode="Markdown"
     )
@@ -209,14 +239,16 @@ async def help_cmd(msg: Message):
         "📸 *Отправь фото чека* — распознаю товары и добавлю в холодильник.\n\n"
         "*/fridge* — посмотреть, что лежит в холодильнике (сгруппировано по срочности).\n"
         "*/cook* — предложу 3 рецепта из того, что скоро испортится.\n"
+        "*/recipe* — один рецепт по списку продуктов, который ты напишешь через запятую.\n"
         "*/del ID* — удалить товар по ID (можно несколько через пробел).\n"
         "*/clear_expired* — удалить всё просроченное.\n"
         "*/clear* — очистить холодильник полностью.\n"
-        "*/subscribe* — активировать подписку для распознавания чеков.\n"
+        "*/subscribe* — активировать подписку для чеков и рецептов из списка.\n"
         "*/help* — эта справка.\n\n"
         "💎 *Тарифы:*\n"
         "• Всего 4 бесплатных чека за всё время\n"
-        "• Подписка — 50 Stars на 30 дней (без ограничений)\n\n"
+        f"• {MANUAL_RECIPE_LIMIT} бесплатных рецепта из списка на 7 дней\n"
+        f"• Подписка — {SUBSCRIPTION_PRICE} Stars на {SUBSCRIPTION_DAYS} дней без этих лимитов\n\n"
         "💡 *Как купить Stars:*\n"
         "Откройте @PremiumBot → /start → «Telegram Stars».\n\n"
         "💡 *Совет:* отправляйте чек сразу после магазина — "
@@ -306,47 +338,45 @@ async def handle_photo(msg: Message):
 
 # ==================== Telegram Stars Payment ====================
 
+async def offer_subscription(message, user_id):
+    if has_active_subscription(user_id):
+        paid_until = get_subscription_status(user_id)["paid_until"]
+        await message.answer(
+            f"⭐ Подписка активна до {paid_until}.\n"
+            "Распознавание чеков и рецепты из списка доступны без бесплатных лимитов."
+        )
+        return
+
+    try:
+        await bot.send_invoice(
+            chat_id=user_id,
+            title="Подписка FridgeBot",
+            description=f"Чеки и рецепты из списка без бесплатных лимитов на {SUBSCRIPTION_DAYS} дней",
+            payload="receipt_subscription",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label="Подписка FridgeBot", amount=SUBSCRIPTION_PRICE)],
+        )
+    except TelegramAPIError:
+        logging.warning("Не удалось выставить счёт пользователю %s", user_id)
+        await message.answer("⚠️ Не удалось создать платёж. Попробуйте позже.")
+
+
 @dp.message(Command("subscribe"))
 async def cmd_subscribe(msg: Message):
-    user_id = msg.from_user.id
+    await offer_subscription(msg, msg.from_user.id)
 
-    subscription = get_subscription_status(user_id)
-    if subscription and subscription["status"] == "paid" and subscription["paid_until"]:
-        try:
-            from datetime import datetime as dt
-            until = dt.strptime(subscription["paid_until"], "%Y-%m-%d").date()
-            await msg.answer(
-                f"⭐ У вас активна подписка до {until.strftime('%d.%m.%Y')}.\n\n"
-                f"Распознавание чеков доступно без ограничений."
-            )
-            return
-        except ValueError:
-            pass
 
-    api_url = f"https://api.telegram.org/bot{os.getenv('TELEGRAM_TOKEN')}/sendInvoice"
-    payload = {
-        "chat_id": user_id,
-        "reply_to_message_id": msg.message_id,
-        "title": "Распознавание чеков",
-        "description": "Подписка на распознавание чеков — 30 дней, без ограничений",
-        "payload": "receipt_subscription",
-        "provider_token": "",
-        "currency": "XTR",
-        "star_count": 50,
-        "prices": [{"label": "Доступ к распознаванию чеков", "amount": 50}],
-    }
-    async with aiohttp.ClientSession() as session:
-        async with session.post(api_url, json=payload) as resp:
-            if resp.status != 200:
-                text = await resp.text()
-                logging.error("sendInvoice failed: %s", text)
-                await msg.answer("⚠️ Не удалось создать платёж. Попробуйте позже.")
-                return
+@dp.callback_query(F.data == "subscribe", F.message.chat.type == "private")
+async def subscribe_button(cb: CallbackQuery):
+    await cb.answer()
+    await offer_subscription(cb.message, cb.from_user.id)
 
 
 @dp.pre_checkout_query()
 async def handle_pre_checkout(query):
-    if query.invoice_payload == "receipt_subscription":
+    if (query.invoice_payload == "receipt_subscription"
+            and query.currency == "XTR" and query.total_amount == SUBSCRIPTION_PRICE):
         await bot.answer_pre_checkout_query(query.id, ok=True)
     else:
         await bot.answer_pre_checkout_query(query.id, ok=False, error_message="Неизвестный товар")
@@ -357,8 +387,12 @@ async def handle_successful_payment(msg: Message):
     payment_id = msg.successful_payment.invoice_payload
     user_id = msg.from_user.id
 
-    if payment_id == "receipt_subscription":
-        paid_until = activate_subscription(user_id, amount=50, currency="XTR", payment_id=msg.successful_payment.telegram_payment_charge_id)
+    if (payment_id == "receipt_subscription" and msg.successful_payment.currency == "XTR"
+            and msg.successful_payment.total_amount == SUBSCRIPTION_PRICE):
+        paid_until = activate_subscription(
+            user_id, amount=SUBSCRIPTION_PRICE, currency="XTR",
+            payment_id=msg.successful_payment.telegram_payment_charge_id,
+        )
         try:
             from datetime import datetime as dt
             until = dt.strptime(paid_until, "%Y-%m-%d").date()
@@ -366,7 +400,7 @@ async def handle_successful_payment(msg: Message):
             await msg.answer(
                 f"✅ Оплата прошла успешно!\n\n"
                 f"Подписка активирована до {until_str}.\n"
-                f"Распознавание чеков доступно без ограничений."
+                "Распознавание чеков и рецепты из списка доступны без бесплатных лимитов."
             )
         except ValueError:
             until_str = paid_until
@@ -379,7 +413,7 @@ async def handle_successful_payment(msg: Message):
             f"💰 *Оплата получена!*\n\n"
             f"Пользователь: {msg.from_user.full_name} (ID: {user_id})\n"
             f"Username: {username}\n"
-            f"Сумма: 50 Stars\n"
+            f"Сумма: {SUBSCRIPTION_PRICE} Stars\n"
             f"Подписка до: {until_str}\n"
             f"Дата: {now}"
         )
@@ -563,32 +597,39 @@ async def send_expiration_alerts(user_id=None):
     return len(rows)
 
 
-# ==================== Напоминание о чеке ====================
+WEEKLY_REMINDER_THEMES = (
+    (MANUAL_RECIPE_BUTTON, (
+        "🍳 Что приготовить на ужин? Напишите через запятую, что у вас есть, и я предложу рецепт.",
+        "🥘 Есть продукты, которые пора использовать? Пришлите список, и я подскажу простое блюдо.",
+        "🍽 Не знаете, что приготовить? Расскажите, что есть на кухне, и я предложу идею для ужина.",
+    )),
+    (RECEIPT_BUTTON, (
+        "📸 Собираетесь в магазин? Сфотографируйте чек и пришлите мне. Я помогу следить за сроками годности.",
+        "🛒 Принесли продукты из магазина? Пришлите фото чека, чтобы собрать список покупок в холодильнике.",
+        "🧊 Хотите вовремя использовать свежие продукты? Отправьте фото чека, и я напомню о сроках.",
+    )),
+)
 
-async def send_start_reminder():
-    """Отправляет однократное напоминание через ~23ч после /start."""
-    user_data = get_users_needing_reminder()
-    if not user_data:
-        return
 
-    reminder_text = (
-        "👋 Привет! Напоминаю про вашего умного кухонного помощника.\n\n"
-        "Просто сфотографируйте и отправьте мне любой бумажный чек после магазина (подойдет и вчерашний). Бот автоматически:\n"
-        "• Распознает продукты и добавит их в холодильник\n"
-        "• Станет следить за сроками годности и присылать алерты\n"
-        "• По одной кнопке предложит ИИ-рецепты ужина из того, что нужно съесть прямо сейчас!\n\n"
-        "Первые 4 сканирования чеков — полностью бесплатны. Загружайте фото, давайте проверим бота в деле! 📸"
-    )
-
-    for user_id, _started_at in user_data:
+async def send_weekly_reminders():
+    for (user_id,) in get_due_weekly_reminders():
+        claim = claim_weekly_reminder(user_id)
+        if claim is None:
+            continue
+        (sent_count,) = claim
+        button, texts = WEEKLY_REMINDER_THEMES[sent_count % len(WEEKLY_REMINDER_THEMES)]
+        variant = sent_count // len(WEEKLY_REMINDER_THEMES) % len(texts)
         try:
-            await bot.send_message(user_id, reminder_text)
-            mark_reminder_sent(user_id)
-            logging.info("Напоминание отправлено пользователю %s", user_id)
+            await bot.send_message(
+                user_id, texts[variant],
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
+            )
+        except TelegramForbiddenError:
+            logging.info("Недельное напоминание недоступно для пользователя %s", user_id)
         except Exception:
-            # Заблокировал бота — помечаем как отправленное, чтобы не спамить
-            mark_reminder_sent(user_id)
-            logging.warning("Пользователь %s заблокировал бота, reminder_sent = 1", user_id)
+            logging.exception("Не удалось отправить недельное напоминание пользователю %s", user_id)
+        else:
+            mark_weekly_reminder_sent(user_id)
 
 
 @dp.message(Command("clear"))
@@ -703,7 +744,10 @@ async def cook(msg: Message):
 
     products_raw = get_all_for_cooking(user_id)
     if not products_raw:
-        await msg.answer("🧊 В холодильнике нет продуктов для готовки.")
+        await msg.answer(
+            "🧊 В холодильнике нет продуктов для готовки.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[MANUAL_RECIPE_BUTTON]]),
+        )
         return
 
     lines = []
@@ -720,27 +764,76 @@ async def cook(msg: Message):
             marker = "⚪ без срока"
         lines.append(f"{marker} | {name} — {qty} {unit}")
 
-    product_list = "\n".join(lines)
+    await send_recipe(msg, generate_recipes, "\n".join(lines))
+
+
+@dp.callback_query(F.data == "manual_recipe", F.message.chat.type == "private")
+async def manual_recipe_button(cb: CallbackQuery):
+    await cb.answer()
+    await cb.message.answer(MANUAL_RECIPE_HINT)
+
+
+@dp.message(Command("recipe"), F.chat.type == "private")
+async def manual_recipe_command(msg: Message, command):
+    if not command.args:
+        await msg.answer(MANUAL_RECIPE_HINT)
+        return
+    await cook_from_list(msg, command.args)
+
+
+@dp.message(F.chat.type == "private", F.text.contains(","), ~F.text.startswith("/"))
+async def manual_recipe_text(msg: Message):
+    await cook_from_list(msg, msg.text)
+
+
+async def cook_from_list(msg, raw_products):
+    ingredients = [item.strip() for item in raw_products.split(",") if item.strip()]
+    if (len(raw_products) > 600 or not ingredients
+            or not all(any(char.isalpha() for char in item) for item in ingredients)):
+        await msg.answer("Пришлите названия продуктов через запятую. Максимум 600 символов.")
+        return
+
+    allowed, reservation_id = reserve_manual_recipe(msg.from_user.id)
+    if not allowed:
+        await msg.answer(
+            f"Вы использовали {MANUAL_RECIPE_LIMIT} бесплатных рецепта за 7 дней. "
+            f"Подписка на {SUBSCRIPTION_DAYS} дней откроет рецепты из списка и распознавание чеков.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[SUBSCRIBE_BUTTON]]),
+        )
+        return
+
+    delivered = False
+    try:
+        delivered = await send_recipe(msg, generate_manual_recipe, "\n".join(ingredients))
+    finally:
+        if not delivered and reservation_id is not None:
+            release_manual_recipe(reservation_id)
+
+
+async def send_recipe(msg, generate, product_list):
     wait_msg = await msg.answer("🍳 Думаю, что приготовить... (до 1 минуты)")
     try:
         async with processing:
-            recipes = await asyncio.to_thread(generate_recipes, product_list)
+            recipes = await asyncio.to_thread(generate, product_list)
+        if not recipes.strip():
+            raise ValueError("Сервис рецептов вернул пустой ответ")
     except requests.exceptions.Timeout:
         await wait_msg.edit_text("⏳ Сервис рецептов не ответил вовремя. Попробуйте ещё раз через минуту.")
-        return
+        return False
     except requests.exceptions.RequestException:
         await wait_msg.edit_text("⚠️ Не удалось подключиться к сервису рецептов. Проверьте интернет и попробуйте позже.")
-        return
+        return False
     except Exception:
         logging.exception("Ошибка генерации рецептов")
         await wait_msg.edit_text("⚠️ Не удалось приготовить ответ с рецептами. Попробуйте ещё раз.")
-        return
+        return False
     try:
         await wait_msg.edit_text(recipes, parse_mode="Markdown")
     except TelegramBadRequest as error:
         if "can't parse entities" not in str(error).lower():
             raise
         await wait_msg.edit_text(recipes)
+    return True
 
 async def send_admin_notification(text: str):
     admin_id = os.getenv("ADMIN_CHAT_ID")
@@ -760,7 +853,8 @@ async def main():
     await bot.set_my_commands([
         BotCommand(command="start", description="Начать работу"),
         BotCommand(command="fridge", description="Мой холодильник"),
-        BotCommand(command="cook", description="Что приготовить"),
+        BotCommand(command="cook", description="Рецепты из холодильника"),
+        BotCommand(command="recipe", description="Рецепт из моего списка продуктов"),
         BotCommand(command="del", description="Удалить товар по ID"),
         BotCommand(command="clear_expired", description="Удалить просроченное"),
         BotCommand(command="clear", description="Очистить всё"),
@@ -777,18 +871,18 @@ async def main():
                 logging.exception("Ошибка фоновой проверки сроков")
             await asyncio.sleep(ALERT_CHECK_INTERVAL)
 
-    async def start_reminder_worker():
+    async def weekly_reminder_worker():
         while True:
             try:
-                await send_start_reminder()
+                await send_weekly_reminders()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logging.exception("Ошибка фоновой проверки напоминаний")
-            await asyncio.sleep(30 * 60)  # каждые 30 минут
+            await asyncio.sleep(WEEKLY_REMINDER_CHECK_INTERVAL)
 
     alert_task = asyncio.create_task(alert_worker())
-    reminder_task = asyncio.create_task(start_reminder_worker())
+    reminder_task = asyncio.create_task(weekly_reminder_worker())
     try:
         await dp.start_polling(bot)
     except asyncio.CancelledError:

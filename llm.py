@@ -7,7 +7,7 @@ import requests
 import urllib3.util.connection
 from dotenv import load_dotenv
 import urllib3
-from prompts import PARSE_PROMPT, RECIPE_PROMPT
+from prompts import MANUAL_RECIPE_PROMPT, PARSE_PROMPT, RECIPE_PROMPT
 load_dotenv()
 
 urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
@@ -95,4 +95,14 @@ def generate_recipes(product_list: str) -> str:
         temperature=0.7,
         max_tokens=2000,
         timeout=180,
+    )
+
+
+def generate_manual_recipe(product_list: str) -> str:
+    return _call_yandexgpt(
+        system=MANUAL_RECIPE_PROMPT,
+        user=product_list,
+        temperature=0.4,
+        max_tokens=650,
+        timeout=30,
     )
